@@ -19,6 +19,11 @@
 | 原单若未发可取消 | `POST /loans/{id}/cancel` 仅允许 `requested/approved/suspended` |
 | 在架状态或谱系更正破坏余量：已发事实不回写；未发单按批准时间、单号顺序重试占用，保得住则保，其余停发，并解释受限母株与在架见证株 | `domain.reevaluate`：按 `(approved_at, id)` 贪心重试所有 `approved/suspended` 借单；停发原因（JSON）含受限母株、缺口与见证株，随借单详情返回。状态变更、谱系更正、取消、返架后自动触发 |
 | 只记录已确认返架的植株，抵达事实不能凭展期结束默认 | 返架只有 `POST /loans/{id}/returns` 一条路径；通用状态接口拒绝把 `out_on_loan` 直接改回 `on_shelf`；不存展期日期、无任何到期自动返架 |
+| 污染事件可记录一个或多个源株；源株及其当前分株谱系中的全部后代属于影响株 | `POST /contaminations` 登记事件与源株；`domain.descendants_by_lineage` 只沿 `batches.parent_plant_id → plants.batch_id` 向下扩展，源株自身也在清单内 |
+| 兄弟株、同温室其他植株不因事件纳入；不推断环境或其他传播方式 | 影响集合只来自谱系子树，不读取温室字段；无任何环境邻近推断 |
+| 影响株可记录待排查 / 已隔离 / 确认安全 | `POST /contaminations/{id}/dispositions`，状态 `pending / quarantined / confirmed_safe` |
+| 可查询事件当前影响清单与待排查数量 | `GET /contaminations/{id}`（`plants`、`pending_count`、`pending_plant_ids` 等）；`GET /contaminations` 列表 |
+| 谱系更正后按当前谱系更新影响清单；已有事件与处置记录保留；新进入清单且无处置记录的植株从待排查开始 | 更正事务内 `domain.refresh_events` 重算每个事件；影响清单实时按谱系计算，处置表只增不删；新成员在清单中无记录即视为 `pending` 并补基线记录，曾离开清单的植株重新进入后沿用旧处置 |
 
 ## 借单状态机
 
@@ -46,7 +51,7 @@ PLANTKEEP_DB=/data/plantkeep.db uvicorn "app.main:create_app" --factory
 ## 测试
 
 ```bash
-python3 -m pytest tests/ -q     # 22 个规则测试
+python3 -m pytest tests/ -q     # 36 个规则测试
 ```
 
 ## API 一览
@@ -61,6 +66,9 @@ python3 -m pytest tests/ -q     # 22 个规则测试
 | `GET /plants` · `POST /plants/{id}/status` | 植株查询 / 在架状态变更 |
 | `POST /loans` · `GET /loans` · `GET /loans/{id}` | 借单申请与查询 |
 | `POST /loans/{id}/approve` · `/dispatch` · `/cancel` · `/returns` | 批准 / 发出 / 取消 / 确认返架 |
+| `POST /contaminations` · `GET /contaminations` · `GET /contaminations/{id}` | 登记污染事件 / 事件列表 / 当前影响清单与待排查数 |
+| `POST /contaminations/{id}/sources` | 为事件追加源株 |
+| `POST /contaminations/{id}/dispositions` | 登记影响株处置（待排查 / 已隔离 / 确认安全） |
 | `POST /admin/reevaluate` | 手动触发未发单重估（幂等） |
 
 ## 示例流程
@@ -73,7 +81,21 @@ curl -X POST :8000/loans -d '{"exhibition":"春季兰展","plant_ids":[3]}' ...
 curl -X POST :8000/loans/1/approve      # 余量不足时 409，info 含受限母株与见证株
 curl -X POST :8000/loans/1/dispatch     # 同事务重核 + 逐株确证后整单发出
 curl -X POST :8000/loans/1/returns -d '{"plant_ids":[3]}' ...   # 显式确认返架
+curl -X POST :8000/contaminations -d '{"source_plant_ids":[3],"note":"温室巡检确诊"}' ...
+curl -X POST :8000/contaminations/1/dispositions \
+     -d '{"plant_id":3,"status":"quarantined","reason":"已移入隔离区"}' ...
+curl :8000/contaminations/1          # 当前影响清单、pending_count
 ```
+
+## 污染事件边界
+
+- 影响株 = 源株自身 + 沿 `batches.parent_plant_id` 能走到的全部子株后代（递归子批）；
+  源株的兄弟株、亲本、同温室其他植株都**不**纳入。
+- 只按分株谱系判断，不推断环境、接触或其他传播路径。
+- 影响清单是实时计算视图，不是快照；谱系更正后立即反映新谱系。
+- 处置记录逐 (事件, 植株) 保存并审计（`contamination_disposition_changes`）；
+  植株暂时离开清单不删除记录，重新进入时沿用，只有从未登记过处置的新成员
+  才从 `pending` 开始。
 
 ## 设计说明与边界
 

@@ -228,7 +228,6 @@ def register_batch(conn, code: str, parent_plant_id: int, children: list[dict]) 
         parent_batch = get_or_404(conn, "batches", parent["batch_id"], "亲本来源批")
         root_id = parent_batch["root_batch_id"]  # 后代归入同一兄弟线根批
     conn.execute("UPDATE batches SET root_batch_id = ? WHERE id = ?", (root_id, batch_id))
-
     seen_codes: set[str] = set()
     for ch in children:
         get_or_404(conn, "greenhouses", ch["greenhouse_id"], "温室")
@@ -319,10 +318,12 @@ def correct_lineage(conn, batch_id: int, new_parent_plant_id: int, reason: str) 
         (batch_id, old_parent, new_parent_plant_id, reason, ts),
     ).lastrowid
     changes = reevaluate(conn)  # 谱系更正可能破坏余量 -> 重估未发单
+    contamination = refresh_events(conn)  # 影响清单按更正后的谱系刷新
     return {
         "correction": dict(get_or_404(conn, "lineage_corrections", cid, "更正记录")),
         "batch": batch_detail(conn, batch_id),
         "reevaluation": changes,
+        "contamination_events": contamination,
     }
 
 
@@ -554,6 +555,279 @@ def reevaluate(conn) -> list[dict]:
             )
             kept |= set(items)
     return changes
+
+
+# ---------------------------------------------------------------- 污染事件
+
+DISPOSITION_PENDING = "pending"
+DISPOSITION_QUARANTINED = "quarantined"
+DISPOSITION_SAFE = "confirmed_safe"
+DISPOSITIONS = (DISPOSITION_PENDING, DISPOSITION_QUARANTINED, DISPOSITION_SAFE)
+
+
+def descendants_by_lineage(conn, root_ids: set[int]) -> set[int]:
+    """沿分株谱系求源株及其全部后代。
+
+    只按 plants / batches 的父子关系向下推导，不推断温室或其他传播方式：
+    - 源株自身的所有子批中的植株是后代；
+    - 后代植株再分株的子批继续向下；
+    - 兄弟株（同一亲本的其他子株）不在源株的子树内，不会被纳入。
+    """
+    affected: set[int] = set(root_ids)
+    if not affected:
+        return affected
+    # 逐层向下扩展：每轮取 frontier 中植株的子批，再加入其全部子株。
+    # 谱系无环由更正校验保证；已纳入集合防止异常数据造成死循环。
+    frontier = set(root_ids)
+    while frontier:
+        marks = ",".join("?" * len(frontier))
+        rows = conn.execute(
+            f"""SELECT p.id AS plant_id
+                FROM batches b JOIN plants p ON p.batch_id = b.id
+                WHERE b.parent_plant_id IN ({marks})""",
+            list(frontier),
+        ).fetchall()
+        next_frontier: set[int] = set()
+        for r in rows:
+            pid = r["plant_id"]
+            if pid not in affected:
+                affected.add(pid)
+                next_frontier.add(pid)
+        frontier = next_frontier
+    return affected
+
+
+def event_source_ids(conn, event_id: int) -> list[int]:
+    rows = conn.execute(
+        "SELECT plant_id FROM contamination_sources WHERE event_id = ? ORDER BY plant_id",
+        (event_id,),
+    ).fetchall()
+    return [r["plant_id"] for r in rows]
+
+
+def event_affected_ids(conn, event_id: int) -> set[int]:
+    return descendants_by_lineage(conn, set(event_source_ids(conn, event_id)))
+
+
+def _ensure_disposition(conn, event_id: int, plant_id: int) -> None:
+    """新进入影响清单且尚无处置记录的植株：建立 pending 初始记录。"""
+    exists = conn.execute(
+        "SELECT 1 FROM contamination_dispositions WHERE event_id = ? AND plant_id = ?",
+        (event_id, plant_id),
+    ).fetchone()
+    if exists:
+        return
+    ts = now_iso()
+    conn.execute(
+        """INSERT INTO contamination_dispositions(event_id, plant_id, status,
+                                                   reason, updated_at)
+           VALUES (?,?,'pending',NULL,?)""",
+        (event_id, plant_id, ts),
+    )
+    conn.execute(
+        """INSERT INTO contamination_disposition_changes(
+               event_id, plant_id, old_status, new_status, reason, created_at)
+           VALUES (?,?,NULL,'pending',NULL,?)""",
+        (event_id, plant_id, ts),
+    )
+
+
+def sync_event_affected(conn, event_id: int) -> set[int]:
+    """按当前谱系刷新影响清单与处置底账。
+
+    - 影响清单始终由当前谱系实时计算，不落库；
+    - 对进入清单且从无处置记录的植株补一条 pending 基线，保证"新进入
+      清单的植株从待排查开始"；
+    - 已有处置记录一律保留，即使植株暂时离开清单；重新进入后沿用。
+    """
+    affected = event_affected_ids(conn, event_id)
+    for pid in sorted(affected):
+        _ensure_disposition(conn, event_id, pid)
+    return affected
+
+
+def create_contamination_event(conn, source_plant_ids: list[int],
+                               code: str | None = None,
+                               note: str | None = None) -> dict:
+    if not source_plant_ids:
+        raise DomainError(409, "污染事件必须至少记录一个源株")
+    if len(set(source_plant_ids)) != len(source_plant_ids):
+        raise DomainError(409, "同一事件的源株重复")
+    if code is not None:
+        if conn.execute(
+            "SELECT 1 FROM contamination_events WHERE code = ?", (code,)
+        ).fetchone():
+            raise DomainError(409, f"污染事件编号重复: {code}")
+    for pid in source_plant_ids:
+        get_or_404(conn, "plants", pid, "源株")
+    ts = now_iso()
+    eid = conn.execute(
+        "INSERT INTO contamination_events(code, note, created_at) VALUES (?,?,?)",
+        (code, note, ts),
+    ).lastrowid
+    for pid in source_plant_ids:
+        conn.execute(
+            "INSERT INTO contamination_sources(event_id, plant_id) VALUES (?,?)",
+            (eid, pid),
+        )
+    sync_event_affected(conn, eid)
+    return event_detail(conn, eid)
+
+
+def add_event_sources(conn, event_id: int, source_plant_ids: list[int]) -> dict:
+    """为一个已登记事件追加源株；影响清单按当前谱系立即扩展。"""
+    get_or_404(conn, "contamination_events", event_id, "污染事件")
+    if not source_plant_ids:
+        raise DomainError(409, "追加源株不能为空")
+    if len(set(source_plant_ids)) != len(source_plant_ids):
+        raise DomainError(409, "追加的源株重复")
+    for pid in source_plant_ids:
+        get_or_404(conn, "plants", pid, "源株")
+        if conn.execute(
+            "SELECT 1 FROM contamination_sources WHERE event_id = ? AND plant_id = ?",
+            (event_id, pid),
+        ).fetchone():
+            raise DomainError(409, "该植株已是本事件源株",
+                              {"event_id": event_id, "plant_id": pid})
+    for pid in source_plant_ids:
+        conn.execute(
+            "INSERT INTO contamination_sources(event_id, plant_id) VALUES (?,?)",
+            (event_id, pid),
+        )
+    sync_event_affected(conn, event_id)
+    return event_detail(conn, event_id)
+
+
+def set_disposition(conn, event_id: int, plant_id: int, status: str,
+                    reason: str | None = None) -> dict:
+    """记录一株影响株的处置状态。只允许当前影响清单内的植株。"""
+    if status not in DISPOSITIONS:
+        raise DomainError(409, f"未知处置状态: {status}",
+                          {"allowed": list(DISPOSITIONS)})
+    get_or_404(conn, "contamination_events", event_id, "污染事件")
+    affected = sync_event_affected(conn, event_id)
+    if plant_id not in affected:
+        raise DomainError(
+            409, "植株不在本事件当前影响清单内，不能登记处置",
+            {"event_id": event_id, "plant_id": plant_id},
+        )
+    old = conn.execute(
+        "SELECT status FROM contamination_dispositions WHERE event_id = ? AND plant_id = ?",
+        (event_id, plant_id),
+    ).fetchone()
+    old_status = old["status"] if old else None
+    ts = now_iso()
+    conn.execute(
+        """UPDATE contamination_dispositions
+           SET status = ?, reason = ?, updated_at = ?
+           WHERE event_id = ? AND plant_id = ?""",
+        (status, reason, ts, event_id, plant_id),
+    )
+    if old_status != status:
+        conn.execute(
+            """INSERT INTO contamination_disposition_changes(
+                   event_id, plant_id, old_status, new_status, reason, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (event_id, plant_id, old_status, status, reason, ts),
+        )
+    return event_detail(conn, event_id)
+
+
+def line_of(conn, plant_id: int) -> dict:
+    """植株的谱系溯源：所在批与批亲本，便于说明影响关系。"""
+    p = get_or_404(conn, "plants", plant_id, "植株")
+    out = {
+        "id": p["id"], "code": p["code"], "mother_id": p["mother_id"],
+        "batch_id": p["batch_id"], "is_mother_origin": bool(p["is_mother_origin"]),
+    }
+    if p["batch_id"] is not None:
+        b = conn.execute(
+            """SELECT b.id, b.code, b.parent_plant_id, p.code AS parent_plant_code
+               FROM batches b JOIN plants p ON p.id = b.parent_plant_id
+               WHERE b.id = ?""",
+            (p["batch_id"],),
+        ).fetchone()
+        if b:
+            out["batch"] = {
+                "id": b["id"], "code": b["code"],
+                "parent_plant_id": b["parent_plant_id"],
+                "parent_plant_code": b["parent_plant_code"],
+            }
+    return out
+
+
+def event_detail(conn, event_id: int) -> dict:
+    """事件当前影响清单与待排查数量。
+
+    只读：清单按当前谱系计算；清单内没有处置记录的植株视为 pending。
+    处置只读取当前影响清单内植株的处置记录；清单外植株即使留有旧记录
+    也不计入，重新进入清单后沿用旧处置（无记录则从 pending 开始）。
+    """
+    e = dict(get_or_404(conn, "contamination_events", event_id, "污染事件"))
+    source_ids = event_source_ids(conn, event_id)
+    affected = event_affected_ids(conn, event_id)
+    disposition_rows = {
+        r["plant_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT * FROM contamination_dispositions WHERE event_id = ?", (event_id,)
+        ).fetchall()
+    }
+
+    items = []
+    for pid in sorted(affected):
+        d = disposition_rows.get(pid)
+        appears = d is not None
+        items.append({
+            "plant_id": pid,
+            "disposition": d["status"] if appears else DISPOSITION_PENDING,
+            "disposition_reason": d["reason"] if appears else None,
+            "disposition_updated_at": d["updated_at"] if appears else None,
+            # 新进入清单且从未登记处置：标记出来，便于管理员知道要从待排查开始
+            "disposition_recorded": appears,
+            "is_source": pid in source_ids,
+            "lineage": line_of(conn, pid),
+        })
+
+    pending = [i["plant_id"] for i in items if i["disposition"] == DISPOSITION_PENDING]
+    e["source_plant_ids"] = source_ids
+    e["affected_count"] = len(items)
+    e["pending_count"] = len(pending)
+    e["pending_plant_ids"] = pending
+    e["dispositions"] = {
+        s: [i["plant_id"] for i in items if i["disposition"] == s]
+        for s in DISPOSITIONS
+    }
+    e["plants"] = items
+    return e
+
+
+def list_events(conn) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id FROM contamination_events ORDER BY id"
+    ).fetchall()
+    return [event_detail(conn, r["id"]) for r in rows]
+
+
+def refresh_events(conn) -> list[dict]:
+    """谱系更正后按当前谱系刷新每个事件的影响清单。
+
+    影响清单只由当前分株谱系决定；处置记录不删除，只有新进入清单且
+    没有处置记录的植株补 pending。
+    """
+    rows = conn.execute(
+        "SELECT id FROM contamination_events ORDER BY id"
+    ).fetchall()
+    result = []
+    for r in rows:
+        sync_event_affected(conn, r["id"])  # 新进入清单的植株补 pending 基线
+        detail = event_detail(conn, r["id"])
+        result.append({
+            "event_id": r["id"],
+            "affected_count": detail["affected_count"],
+            "pending_count": detail["pending_count"],
+            "pending_plant_ids": detail["pending_plant_ids"],
+        })
+    return result
 
 
 # ---------------------------------------------------------------- 查询

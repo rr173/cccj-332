@@ -79,6 +79,46 @@ CREATE TABLE IF NOT EXISTS loan_items (
     returned_at TEXT,
     PRIMARY KEY (order_id, plant_id)
 );
+
+-- 污染事件。一个事件可有一个或多个源株；影响范围只按分株谱系向下推导。
+CREATE TABLE IF NOT EXISTS contamination_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    code       TEXT UNIQUE,
+    note       TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- 事件的源株（至少一个）。影响株始终包含源株自身。
+CREATE TABLE IF NOT EXISTS contamination_sources (
+    event_id INTEGER NOT NULL REFERENCES contamination_events(id),
+    plant_id INTEGER NOT NULL REFERENCES plants(id),
+    PRIMARY KEY (event_id, plant_id)
+);
+
+-- 影响株的当前处置。状态：
+--   pending 待排查 / quarantined 已隔离 / confirmed_safe 确认安全
+-- 植株暂时离开当前影响清单时该行不删除，重新进入后沿用已有处置。
+CREATE TABLE IF NOT EXISTS contamination_dispositions (
+    event_id   INTEGER NOT NULL REFERENCES contamination_events(id),
+    plant_id   INTEGER NOT NULL REFERENCES plants(id),
+    status     TEXT NOT NULL
+               CHECK (status IN ('pending', 'quarantined', 'confirmed_safe')),
+    reason     TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (event_id, plant_id)
+);
+
+-- 处置变更审计：只追加，不随谱系更正或植株离开影响清单而删除。
+CREATE TABLE IF NOT EXISTS contamination_disposition_changes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id   INTEGER NOT NULL REFERENCES contamination_events(id),
+    plant_id   INTEGER NOT NULL REFERENCES plants(id),
+    old_status TEXT,
+    new_status TEXT NOT NULL
+               CHECK (new_status IN ('pending', 'quarantined', 'confirmed_safe')),
+    reason     TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 

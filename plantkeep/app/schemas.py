@@ -49,3 +49,23 @@ class LoanIn(BaseModel):
 
 class ReturnIn(BaseModel):
     plant_ids: list[int] = Field(min_length=1, description="本次确认返架的植株")
+
+
+class ContaminationEventIn(BaseModel):
+    source_plant_ids: list[int] = Field(
+        min_length=1, description="确认污染的源株，可多个"
+    )
+    code: Optional[str] = Field(default=None, description="事件编号（可选，唯一）")
+    note: Optional[str] = None
+
+
+class ContaminationSourcesIn(BaseModel):
+    plant_ids: list[int] = Field(min_length=1, description="追加的源株")
+
+
+class DispositionIn(BaseModel):
+    plant_id: int
+    status: Literal["pending", "quarantined", "confirmed_safe"] = Field(
+        description="待排查 / 已隔离 / 确认安全"
+    )
+    reason: Optional[str] = None

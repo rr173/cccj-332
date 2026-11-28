@@ -196,6 +196,43 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         with db.tx(conn):
             return domain.confirm_returns(conn, order_id, body.plant_ids)
 
+    # ---------------------------------------------------------- 污染事件
+
+    @app.post("/contaminations", status_code=201,
+              summary="登记污染事件（一个或多个源株，影响范围按分株谱系推导）")
+    def add_contamination(body: schemas.ContaminationEventIn, conn=Depends(get_conn)):
+        with db.tx(conn):
+            return domain.create_contamination_event(
+                conn, body.source_plant_ids, body.code, body.note
+            )
+
+    @app.get("/contaminations", summary="污染事件列表（含当前影响清单与待排查数）")
+    def list_contaminations(conn=Depends(get_conn)):
+        return domain.list_events(conn)
+
+    @app.get("/contaminations/{event_id}",
+             summary="事件当前影响清单与待排查数量")
+    def get_contamination(event_id: int, conn=Depends(get_conn)):
+        return domain.event_detail(conn, event_id)
+
+    @app.post("/contaminations/{event_id}/sources",
+              summary="为事件追加源株（影响清单按当前谱系扩展）")
+    def add_contamination_sources(event_id: int,
+                                  body: schemas.ContaminationSourcesIn,
+                                  conn=Depends(get_conn)):
+        with db.tx(conn):
+            return domain.add_event_sources(conn, event_id, body.plant_ids)
+
+    @app.post("/contaminations/{event_id}/dispositions",
+              summary="登记影响株处置：待排查 / 已隔离 / 确认安全")
+    def set_contamination_disposition(event_id: int,
+                                      body: schemas.DispositionIn,
+                                      conn=Depends(get_conn)):
+        with db.tx(conn):
+            return domain.set_disposition(
+                conn, event_id, body.plant_id, body.status, body.reason
+            )
+
     # ---------------------------------------------------------- 维护
 
     @app.post("/admin/reevaluate",
